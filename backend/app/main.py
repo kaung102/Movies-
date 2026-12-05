@@ -126,7 +126,7 @@ async def process_job(job: Path, src: Path, voice: str, style: str, delivery: st
             scene_end=float(groups[i+1][0]["start"]) if i+1<len(groups) else total
             scene_window=max(1.0,scene_end-scene_start)
             target_seconds=max(1.0,scene_window*0.82)
-            transcript="\\n".join(x["text"] for x in g)
+            transcript="\n".join(x["text"] for x in g)
             burmese=await narrate(transcript,style,target_seconds)
             mp3=job/f"part_{i}.mp3"; wavpart=job/f"part_{i}.wav"
             await make_tts(burmese,voice,mp3,rate,pitch)
