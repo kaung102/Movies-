@@ -57,6 +57,9 @@ def duration(path: Path) -> float:
     if p.returncode: raise RuntimeError(p.stderr)
     return float(p.stdout.strip())
 
+@app.get("/")
+def root(): return {"ok":True,"service":"Myanmar AI Dubbing Studio API","health":"/health"}
+
 @app.get("/health")
 def health(): return {"ok":True,"service":"Myanmar AI Dubbing Studio","voices":list(VOICES)}
 
@@ -72,13 +75,12 @@ async def process_video(video: UploadFile=File(...), voice: str=Form("thiha"), s
     try:
         with src.open("wb") as f:
             while chunk:=await video.read(1024*1024): f.write(chunk)
-        original=job/"original.mp4"; wav=job/"source.wav"
-        run(["ffmpeg","-y","-i",str(src),"-map","0:v:0","-map","0:a:0?","-c:v","libx264","-preset","veryfast","-c:a","aac",str(original)])
-        check=subprocess.run(["ffprobe","-v","error","-select_streams","a:0","-show_entries","stream=index","-of","csv=p=0",str(original)],capture_output=True,text=True)
+        wav=job/"source.wav"
+        check=subprocess.run(["ffprobe","-v","error","-select_streams","a:0","-show_entries","stream=index","-of","csv=p=0",str(src)],capture_output=True,text=True)
         if check.returncode or not check.stdout.strip(): raise RuntimeError("ဗီဒီယိုထဲတွင် အသံလမ်းကြောင်း မတွေ့ပါ။")
-        run(["ffmpeg","-y","-i",str(original),"-vn","-ac","1","-ar","16000",str(wav)])
+        run(["ffmpeg","-threads","1","-y","-i",str(src),"-vn","-ac","1","-ar","16000","-threads","1",str(wav)])
         model=whisper_model()
-        segments,info=model.transcribe(str(wav),language="zh",vad_filter=True,beam_size=3)
+        segments,info=model.transcribe(str(wav),language="zh",vad_filter=False,beam_size=1,condition_on_previous_text=False)
         segs=[{"start":float(s.start),"end":float(s.end),"text":s.text.strip()} for s in segments if s.text.strip()]
         if not segs: raise RuntimeError("တရုတ်စကားပြောသံ မတွေ့ပါ။")
         groups=[]; cur=[]; start=segs[0]["start"]
@@ -86,7 +88,7 @@ async def process_video(video: UploadFile=File(...), voice: str=Form("thiha"), s
             if cur and s["end"]-start>22: groups.append(cur); cur=[]; start=s["start"]
             cur.append(s)
         if cur: groups.append(cur)
-        total=duration(original); pieces=[]
+        total=duration(src); pieces=[]
         for i,g in enumerate(groups):
             burmese=await narrate("\n".join(x["text"] for x in g),style)
             mp3=job/f"part_{i}.mp3"; wavpart=job/f"part_{i}.wav"
@@ -96,14 +98,14 @@ async def process_video(video: UploadFile=File(...), voice: str=Form("thiha"), s
             ratio=duration(wavpart)/target
             speed=min(1.65,max(0.70,ratio))
             fitted=job/f"fitted_{i}.wav"
-            run(["ffmpeg","-y","-i",str(wavpart),"-filter:a",f"atempo={speed:.4f}","-ac","1","-ar","24000",str(fitted)])
+            run(["ffmpeg","-threads","1","-y","-i",str(wavpart),"-filter:a",f"atempo={speed:.4f}","-ac","1","-ar","24000","-threads","1",str(fitted)])
             pieces.append((g[0]["start"],fitted))
         inputs=[]; filters=[]
         for _,p in pieces: inputs += ["-i",str(p)]
         for i,(offset,_) in enumerate(pieces): filters.append(f"[{i+1}:a]adelay={int(offset*1000)}|{int(offset*1000)},volume=1.8[a{i}]")
         labels="".join(f"[a{i}]" for i in range(len(pieces)))
         filters.append(f"{labels}amix=inputs={len(pieces)}:duration=longest:normalize=0,apad,atrim=0:{total:.3f}[dub]")
-        run(["ffmpeg","-y","-i",str(original),*inputs,"-filter_complex",";".join(filters),"-map","0:v:0","-map","[dub]","-c:v","copy","-c:a","aac","-b:a","192k","-shortest",str(job/"Myanmar_Dubbed.mp4")])
+        run(["ffmpeg","-threads","1","-y","-i",str(src),*inputs,"-filter_complex",";".join(filters),"-map","0:v:0","-map","[dub]","-c:v","copy","-c:a","aac","-b:a","128k","-threads","1","-shortest",str(job/"Myanmar_Dubbed.mp4")])
         (job/"transcript.json").write_text(json.dumps({"language":info.language,"segments":segs},ensure_ascii=False,indent=2),encoding="utf-8")
         return {"ok":True,"job_id":job.name,"download_url":f"/api/download/{job.name}","segments":len(segs),"voice":VOICES[voice],"delivery":delivery,"note":"Scene အလိုက် အသံအချိန်ညှိထားသည်။ Lip-sync မပါဝင်ပါ။"}
     except httpx.HTTPStatusError as e:
