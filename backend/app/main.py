@@ -22,20 +22,32 @@ def run(cmd: list[str]) -> None:
 def whisper_model():
     global _model
     if _model is None:
-        _model = WhisperModel(os.getenv("WHISPER_MODEL", "small"), device="cpu", compute_type="int8")
+        _model = WhisperModel(os.getenv("WHISPER_MODEL", "tiny"), device="cpu", compute_type="int8")
     return _model
 
 async def narrate(text: str, style: str) -> str:
-    key = os.getenv("GROQ_API_KEY", "").strip()
-    if not key: raise RuntimeError("Server တွင် GROQ_API_KEY မသတ်မှတ်ရသေးပါ။")
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("Server တွင် GEMINI_API_KEY မသတ်မှတ်ရသေးပါ။")
     prompt = f"""You are a professional Burmese movie recap narrator. Rewrite the Chinese transcript into natural spoken Burmese third-person narration, not dialogue dubbing and not a literal line-by-line translation. Preserve every event, names, cause/effect and order. Do not invent events. Keep narration concise for the scene duration. Use Myanmar script only. No headings, notes, quotes or stage directions. Style: {style}. Transcript:
 {text}"""
-    async with httpx.AsyncClient(timeout=90) as client:
-        r = await client.post("https://api.groq.com/openai/v1/chat/completions",
-          headers={"Authorization":f"Bearer {key}","Content-Type":"application/json","HTTP-Referer":"https://localhost","X-Title":"Myanmar AI Dubbing Studio"},
-          json={"model":os.getenv("GROQ_MODEL","llama-3.3-70b-versatile"),"messages":[{"role":"user","content":prompt}],"temperature":0.25})
+    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    async with httpx.AsyncClient(timeout=120) as client:
+        r = await client.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+            json={
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.25, "maxOutputTokens": 4096}
+            }
+        )
         r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"].strip()
+        data = r.json()
+        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        result = "".join(p.get("text", "") for p in parts).strip()
+        if not result:
+            raise RuntimeError("Gemini မှ စာသားပြန်မရပါ။")
+        return result
 
 async def make_tts(text: str, voice: str, out: Path, rate: str="+0%", pitch: str="+0Hz"):
     await edge_tts.Communicate(text, VOICES[voice], rate=rate, pitch=pitch).save(str(out))
