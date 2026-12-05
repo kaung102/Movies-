@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, uuid, shutil, subprocess, json, asyncio
+import os, uuid, shutil, subprocess, json, asyncio, base64
 from pathlib import Path
 import httpx, edge_tts
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
@@ -27,20 +27,25 @@ def whisper_model():
         _model = WhisperModel(os.getenv("WHISPER_MODEL", "tiny"), device="cpu", compute_type="int8")
     return _model
 
-async def narrate(text: str, style: str, target_seconds: float, shorten: bool=False) -> str:
+async def narrate(text: str, style: str, target_seconds: float, shorten: bool=False, scene_frames: list[tuple[float, Path]] | None=None) -> str:
     key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key:
         raise RuntimeError("Server တွင် GEMINI_API_KEY မသတ်မှတ်ရသေးပါ။")
     timing_instruction = (f"The narration must fit naturally within about {target_seconds:.1f} seconds at a normal speaking pace. Prioritize the key visible actions in this time window. " + ("Shorten more aggressively while preserving the main events and their order; remove repetition and minor detail, never add facts. " if shorten else "Be concise but complete; do not rush or pad with silence. "))
-    prompt = f"""You are a professional Burmese movie recap narrator. Rewrite the Chinese transcript into natural spoken Burmese third-person narration, not dialogue dubbing and not a literal line-by-line translation. Preserve the key events, names, cause/effect and order. Do not invent events. {timing_instruction} Use Myanmar script only. No headings, notes, quotes or stage directions. Style: {style}. Transcript:
+    visual_instruction = ("Video frames from this exact time window are attached in chronological order with timestamps. Inspect what is visibly happening and anchor the narration to those shots. Keep the transcript's plot facts and chronology, but choose wording and emphasis that match the visible action. Do not invent visual details, characters, actions, emotions, or events that are not supported by the transcript or frames. If a detail is unclear, leave it out. " if scene_frames else "")
+    prompt = f"""You are a professional Burmese movie recap narrator. Rewrite the Chinese transcript into natural spoken Burmese third-person narration, not dialogue dubbing and not a literal line-by-line translation. Preserve the key events, names, cause/effect and order. Do not invent events. {visual_instruction}{timing_instruction} Use Myanmar script only. No headings, notes, quotes or stage directions. Style: {style}. Transcript:
 {text}"""
+    parts = [{"text": prompt}]
+    for timestamp, frame_path in (scene_frames or []):
+        parts.append({"text": f"Video frame at {timestamp:.1f} seconds:"})
+        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(frame_path.read_bytes()).decode("ascii")}})
     model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
     async with httpx.AsyncClient(timeout=120) as client:
         r = await client.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
             headers={"x-goog-api-key": key, "Content-Type": "application/json"},
             json={
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "contents": [{"role": "user", "parts": parts}],
                 "generationConfig": {"temperature": 0.25, "maxOutputTokens": 4096}
             }
         )
@@ -72,6 +77,27 @@ def duration(path: Path) -> float:
     p=subprocess.run(["ffprobe","-v","error","-show_entries","format=duration","-of","default=noprint_wrappers=1:nokey=1",str(path)],capture_output=True,text=True)
     if p.returncode: raise RuntimeError(p.stderr)
     return float(p.stdout.strip())
+
+def extract_video_frames(src: Path, job: Path, total: float) -> list[tuple[float, Path]]:
+    # Sample at most 48 low-resolution frames so visual analysis stays within the Free instance memory budget.
+    interval = max(4.0, total / 48.0)
+    pattern = job / "scene_%03d.jpg"
+    run(["ffmpeg", "-threads", "1", "-y", "-i", str(src), "-vf", f"fps=1/{interval:.3f},scale=384:-2", "-q:v", "8", "-frames:v", "48", str(pattern)])
+    frames = [(index * interval, path) for index, path in enumerate(sorted(job.glob("scene_*.jpg")))]
+    if not frames:
+        raise RuntimeError("ဗီဒီယိုမြင်ကွင်းပုံရိပ်များကို မဖတ်နိုင်ပါ။")
+    return frames
+
+
+def frames_for_window(frames: list[tuple[float, Path]], start: float, end: float, limit: int = 4) -> list[tuple[float, Path]]:
+    candidates = [item for item in frames if start <= item[0] < end]
+    if not candidates:
+        midpoint = (start + end) / 2.0
+        candidates = [min(frames, key=lambda item: abs(item[0] - midpoint))]
+    if len(candidates) <= limit:
+        return candidates
+    indexes = [round(i * (len(candidates) - 1) / (limit - 1)) for i in range(limit)]
+    return [candidates[index] for index in indexes]
 
 @app.get("/")
 def root(): return {"ok":True,"service":"Myanmar AI Dubbing Studio API","health":"/health"}
@@ -119,22 +145,26 @@ async def process_job(job: Path, src: Path, voice: str, style: str, delivery: st
             if cur and s["end"]-start>22: groups.append(cur); cur=[]; start=s["start"]
             cur.append(s)
         if cur: groups.append(cur)
-        JOBS[job.name]["stage"]="မြန်မာ Movies Recap ဇာတ်ကြောင်းရေးပြီး အသံထုတ်နေသည်"
-        total=duration(src); pieces=[]
+        total=duration(src)
+        JOBS[job.name]["stage"]="ဗီဒီယိုမြင်ကွင်းတွေကို အချိန်လိုက် ခွဲခြမ်းစိတ်ဖြာနေသည်"
+        video_frames=await run_in_threadpool(extract_video_frames,src,job,total)
+        JOBS[job.name]["stage"]="မြင်ကွင်းနဲ့ကိုက်ညီတဲ့ မြန်မာ Movies Recap အသံထုတ်နေသည်"
+        pieces=[]
         for i,g in enumerate(groups):
             scene_start=float(g[0]["start"])
             scene_end=float(groups[i+1][0]["start"]) if i+1<len(groups) else total
             scene_window=max(1.0,scene_end-scene_start)
             target_seconds=max(1.0,scene_window*0.82)
             transcript="\n".join(x["text"] for x in g)
-            burmese=await narrate(transcript,style,target_seconds)
+            window_frames=frames_for_window(video_frames,scene_start,scene_end)
+            burmese=await narrate(transcript,style,target_seconds,scene_frames=window_frames)
             mp3=job/f"part_{i}.mp3"; wavpart=job/f"part_{i}.wav"
             await make_tts(burmese,voice,mp3,rate,pitch)
             run(["ffmpeg","-threads","1","-y","-i",str(mp3),"-ac","1","-ar","24000","-threads","1",str(wavpart)])
             spoken=duration(wavpart)
             # If the first draft is too long for its scene window, ask Gemini to shorten it before changing voice speed.
             if spoken>target_seconds:
-                burmese=await narrate(transcript,style,target_seconds,shorten=True)
+                burmese=await narrate(transcript,style,target_seconds,shorten=True,scene_frames=window_frames)
                 await make_tts(burmese,voice,mp3,rate,pitch)
                 run(["ffmpeg","-threads","1","-y","-i",str(mp3),"-ac","1","-ar","24000","-threads","1",str(wavpart)])
                 spoken=duration(wavpart)
