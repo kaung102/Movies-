@@ -2,7 +2,7 @@ from __future__ import annotations
 import os, uuid, shutil, subprocess, json
 from pathlib import Path
 import httpx, edge_tts
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from faster_whisper import WhisperModel
@@ -13,6 +13,7 @@ WORK.mkdir(parents=True, exist_ok=True)
 app = FastAPI(title="Myanmar AI Dubbing Studio API", version="0.3.1")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=False, allow_methods=["GET","POST","OPTIONS"], allow_headers=["*"])
 _model = None
+JOBS: dict[str, dict] = {}
 VOICES = {"thiha":"my-MM-ThihaNeural", "nilar":"my-MM-NilarNeural"}
 
 def run(cmd: list[str]) -> None:
@@ -64,21 +65,32 @@ def root(): return {"ok":True,"service":"Myanmar AI Dubbing Studio API","health"
 def health(): return {"ok":True,"service":"Myanmar AI Dubbing Studio","voices":list(VOICES)}
 
 @app.post("/api/process")
-async def process_video(video: UploadFile=File(...), voice: str=Form("thiha"), style: str=Form("cinematic"), delivery: str=Form("normal")):
+async def process_video(background_tasks: BackgroundTasks, video: UploadFile=File(...), voice: str=Form("thiha"), style: str=Form("cinematic"), delivery: str=Form("normal")):
     if voice not in VOICES: raise HTTPException(400,"မသိသောအသံရွေးချယ်မှု")
     if not (video.filename or "").lower().endswith((".mp4",".mov",".mkv",".webm")): raise HTTPException(400,"MP4, MOV, MKV သို့မဟုတ် WEBM ဖိုင်သာ ထည့်ပါ။")
-    rates={"slow":("-8%","-2Hz"),"normal":("+0%","+0Hz"),"energetic":("+8%","+2Hz")}
-    if delivery not in rates: raise HTTPException(400,"မသိသော အသံပြောနှုန်းရွေးချယ်မှု")
-    rate,pitch=rates[delivery]
-    job=WORK/uuid.uuid4().hex; job.mkdir(parents=True)
-    src=job/("input"+Path(video.filename or "video.mp4").suffix.lower())
+    if delivery not in {"slow","normal","energetic"}: raise HTTPException(400,"မသိသော အသံပြောနှုန်းရွေးချယ်မှု")
+    job=WORK/uuid.uuid4().hex
+    job.mkdir(parents=True)
+    srcfile=job/("input"+Path(video.filename or "video.mp4").suffix.lower())
     try:
-        with src.open("wb") as f:
+        with srcfile.open("wb") as f:
             while chunk:=await video.read(1024*1024): f.write(chunk)
+    except Exception:
+        shutil.rmtree(job,ignore_errors=True)
+        raise
+    JOBS[job.name]={"status":"processing","stage":"ဗီဒီယို Upload ပြီးပါပြီ၊ AI စတင်နေသည်","error":None,"download_url":None}
+    background_tasks.add_task(process_job,job,srcfile,voice,style,delivery)
+    return {"ok":True,"job_id":job.name,"status_url":f"/api/status/{job.name}"}
+
+async def process_job(job: Path, src: Path, voice: str, style: str, delivery: str):
+    try:
+        rate,pitch={"slow":("-8%","-2Hz"),"normal":("+0%","+0Hz"),"energetic":("+8%","+2Hz")}[delivery]
+        JOBS[job.name]["stage"]="ဗီဒီယိုအသံကို ထုတ်ယူနေသည်"
         wav=job/"source.wav"
         check=subprocess.run(["ffprobe","-v","error","-select_streams","a:0","-show_entries","stream=index","-of","csv=p=0",str(src)],capture_output=True,text=True)
         if check.returncode or not check.stdout.strip(): raise RuntimeError("ဗီဒီယိုထဲတွင် အသံလမ်းကြောင်း မတွေ့ပါ။")
         run(["ffmpeg","-threads","1","-y","-i",str(src),"-vn","-ac","1","-ar","16000","-threads","1",str(wav)])
+        JOBS[job.name]["stage"]="တရုတ်စကားပြောသံကို စာပြောင်းနေသည်"
         model=whisper_model()
         segments,info=model.transcribe(str(wav),language="zh",vad_filter=False,beam_size=1,condition_on_previous_text=False)
         segs=[{"start":float(s.start),"end":float(s.end),"text":s.text.strip()} for s in segments if s.text.strip()]
@@ -88,6 +100,7 @@ async def process_video(video: UploadFile=File(...), voice: str=Form("thiha"), s
             if cur and s["end"]-start>22: groups.append(cur); cur=[]; start=s["start"]
             cur.append(s)
         if cur: groups.append(cur)
+        JOBS[job.name]["stage"]="မြန်မာ Movies Recap ဇာတ်ကြောင်းရေးပြီး အသံထုတ်နေသည်"
         total=duration(src); pieces=[]
         for i,g in enumerate(groups):
             burmese=await narrate("\n".join(x["text"] for x in g),style)
@@ -100,6 +113,7 @@ async def process_video(video: UploadFile=File(...), voice: str=Form("thiha"), s
             fitted=job/f"fitted_{i}.wav"
             run(["ffmpeg","-threads","1","-y","-i",str(wavpart),"-filter:a",f"atempo={speed:.4f}","-ac","1","-ar","24000","-threads","1",str(fitted)])
             pieces.append((g[0]["start"],fitted))
+        JOBS[job.name]["stage"]="မြန်မာအသံနှင့် ဗီဒီယိုကို ပေါင်းစပ်နေသည်"
         inputs=[]; filters=[]
         for _,p in pieces: inputs += ["-i",str(p)]
         for i,(offset,_) in enumerate(pieces): filters.append(f"[{i+1}:a]adelay={int(offset*1000)}|{int(offset*1000)},volume=1.8[a{i}]")
@@ -107,11 +121,22 @@ async def process_video(video: UploadFile=File(...), voice: str=Form("thiha"), s
         filters.append(f"{labels}amix=inputs={len(pieces)}:duration=longest:normalize=0,apad,atrim=0:{total:.3f}[dub]")
         run(["ffmpeg","-threads","1","-y","-i",str(src),*inputs,"-filter_complex",";".join(filters),"-map","0:v:0","-map","[dub]","-c:v","copy","-c:a","aac","-b:a","128k","-threads","1","-shortest",str(job/"Myanmar_Dubbed.mp4")])
         (job/"transcript.json").write_text(json.dumps({"language":info.language,"segments":segs},ensure_ascii=False,indent=2),encoding="utf-8")
-        return {"ok":True,"job_id":job.name,"download_url":f"/api/download/{job.name}","segments":len(segs),"voice":VOICES[voice],"delivery":delivery,"note":"Scene အလိုက် အသံအချိန်ညှိထားသည်။ Lip-sync မပါဝင်ပါ။"}
+
+        result={"ok":True,"job_id":job.name,"download_url":f"/api/download/{job.name}","segments":len(segs),"voice":VOICES[voice],"delivery":delivery,"note":"Scene အလိုက် အသံအချိန်ညှိထားသည်။ Lip-sync မပါဝင်ပါ။"}
+        JOBS[job.name].update({"status":"completed","stage":"ပြီးပါပြီ","download_url":result["download_url"],"result":result})
     except httpx.HTTPStatusError as e:
-        shutil.rmtree(job,ignore_errors=True); raise HTTPException(502,f"AI API error: {e.response.text[:1000]}")
+        JOBS[job.name].update({"status":"failed","stage":"AI API အမှား","error":f"AI API error: {e.response.text[:1000]}"})
+        shutil.rmtree(job,ignore_errors=True)
     except Exception as e:
-        shutil.rmtree(job,ignore_errors=True); raise HTTPException(500,str(e))
+        JOBS[job.name].update({"status":"failed","stage":"လုပ်ဆောင်မှု မအောင်မြင်ပါ","error":str(e)})
+        shutil.rmtree(job,ignore_errors=True)
+
+@app.get("/api/status/{job_id}")
+def job_status(job_id: str):
+    if not job_id.isalnum(): raise HTTPException(400,"Invalid job id")
+    item=JOBS.get(job_id)
+    if not item: raise HTTPException(404,"လုပ်ငန်းစဉ် မတွေ့ပါ။ Server restart ဖြစ်ခဲ့နိုင်ပါသည်။")
+    return item
 
 @app.get("/api/download/{job_id}")
 def download(job_id: str):
