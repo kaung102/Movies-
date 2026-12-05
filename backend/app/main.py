@@ -120,17 +120,17 @@ async def process_job(job: Path, src: Path, voice: str, style: str, delivery: st
         if cur: groups.append(cur)
         JOBS[job.name]["stage"]="မြန်မာ Movies Recap ဇာတ်ကြောင်းရေးပြီး အသံထုတ်နေသည်"
         total=duration(src); pieces=[]
+        narration_cursor=0.0
         for i,g in enumerate(groups):
             burmese=await narrate("\n".join(x["text"] for x in g),style)
             mp3=job/f"part_{i}.mp3"; wavpart=job/f"part_{i}.wav"
             await make_tts(burmese,voice,mp3,rate,pitch)
-            target=max(0.8,g[-1]["end"]-g[0]["start"])
-            run(["ffmpeg","-y","-i",str(mp3),"-ac","1","-ar","24000",str(wavpart)])
-            ratio=duration(wavpart)/target
-            speed=min(1.65,max(0.70,ratio))
-            fitted=job/f"fitted_{i}.wav"
-            run(["ffmpeg","-threads","1","-y","-i",str(wavpart),"-filter:a",f"atempo={speed:.4f}","-ac","1","-ar","24000","-threads","1",str(fitted)])
-            pieces.append((g[0]["start"],fitted))
+            run(["ffmpeg","-threads","1","-y","-i",str(mp3),"-ac","1","-ar","24000","-threads","1",str(wavpart)])
+            # Keep a consistent natural speaking rate; do not independently time-stretch every chunk.
+            # If a chunk runs long, place the next chunk after it instead of overlapping narration.
+            voice_start=max(float(g[0]["start"]),narration_cursor)
+            pieces.append((voice_start,wavpart))
+            narration_cursor=voice_start+duration(wavpart)
         JOBS[job.name]["stage"]="မြန်မာအသံနှင့် ဗီဒီယိုကို ပေါင်းစပ်နေသည်"
         inputs=[]; filters=[]
         for _,p in pieces: inputs += ["-i",str(p)]
