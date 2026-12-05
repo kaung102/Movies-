@@ -5,6 +5,7 @@ import httpx, edge_tts
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 from faster_whisper import WhisperModel
 
 BASE = Path(__file__).resolve().parent.parent
@@ -90,10 +91,14 @@ async def process_job(job: Path, src: Path, voice: str, style: str, delivery: st
         check=subprocess.run(["ffprobe","-v","error","-select_streams","a:0","-show_entries","stream=index","-of","csv=p=0",str(src)],capture_output=True,text=True)
         if check.returncode or not check.stdout.strip(): raise RuntimeError("ဗီဒီယိုထဲတွင် အသံလမ်းကြောင်း မတွေ့ပါ။")
         run(["ffmpeg","-threads","1","-y","-i",str(src),"-vn","-ac","1","-ar","16000","-threads","1",str(wav)])
+        JOBS[job.name]["stage"]="တရုတ်အသံ AI Model ကို ပြင်ဆင်နေသည်"
+        def transcribe_sync(audio_path: str):
+            model=whisper_model()
+            segments,info=model.transcribe(audio_path,language="zh",vad_filter=False,beam_size=1,condition_on_previous_text=False)
+            items=[{"start":float(s.start),"end":float(s.end),"text":s.text.strip()} for s in segments if s.text.strip()]
+            return info.language, items
         JOBS[job.name]["stage"]="တရုတ်စကားပြောသံကို စာပြောင်းနေသည်"
-        model=whisper_model()
-        segments,info=model.transcribe(str(wav),language="zh",vad_filter=False,beam_size=1,condition_on_previous_text=False)
-        segs=[{"start":float(s.start),"end":float(s.end),"text":s.text.strip()} for s in segments if s.text.strip()]
+        language,segs=await run_in_threadpool(transcribe_sync,str(wav))
         if not segs: raise RuntimeError("တရုတ်စကားပြောသံ မတွေ့ပါ။")
         groups=[]; cur=[]; start=segs[0]["start"]
         for s in segs:
@@ -120,7 +125,7 @@ async def process_job(job: Path, src: Path, voice: str, style: str, delivery: st
         labels="".join(f"[a{i}]" for i in range(len(pieces)))
         filters.append(f"{labels}amix=inputs={len(pieces)}:duration=longest:normalize=0,apad,atrim=0:{total:.3f}[dub]")
         run(["ffmpeg","-threads","1","-y","-i",str(src),*inputs,"-filter_complex",";".join(filters),"-map","0:v:0","-map","[dub]","-c:v","copy","-c:a","aac","-b:a","128k","-threads","1","-shortest",str(job/"Myanmar_Dubbed.mp4")])
-        (job/"transcript.json").write_text(json.dumps({"language":info.language,"segments":segs},ensure_ascii=False,indent=2),encoding="utf-8")
+        (job/"transcript.json").write_text(json.dumps({"language":language,"segments":segs},ensure_ascii=False,indent=2),encoding="utf-8")
 
         result={"ok":True,"job_id":job.name,"download_url":f"/api/download/{job.name}","segments":len(segs),"voice":VOICES[voice],"delivery":delivery,"note":"Scene အလိုက် အသံအချိန်ညှိထားသည်။ Lip-sync မပါဝင်ပါ။"}
         JOBS[job.name].update({"status":"completed","stage":"ပြီးပါပြီ","download_url":result["download_url"],"result":result})
