@@ -1,0 +1,107 @@
+from __future__ import annotations
+import os, uuid, shutil, subprocess, json
+from pathlib import Path
+import httpx, edge_tts
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.middleware.cors import CORSMiddleware
+from faster_whisper import WhisperModel
+
+BASE = Path(__file__).resolve().parent.parent
+WORK = Path(os.getenv("WORK_DIR", str(BASE / "work"))).resolve()
+WORK.mkdir(parents=True, exist_ok=True)
+app = FastAPI(title="Myanmar AI Dubbing Studio API", version="0.3.1")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=False, allow_methods=["GET","POST","OPTIONS"], allow_headers=["*"])
+_model = None
+VOICES = {"thiha":"my-MM-ThihaNeural", "nilar":"my-MM-NilarNeural"}
+
+def run(cmd: list[str]) -> None:
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if p.returncode: raise RuntimeError((p.stderr or p.stdout)[-3000:])
+
+def whisper_model():
+    global _model
+    if _model is None:
+        _model = WhisperModel(os.getenv("WHISPER_MODEL", "small"), device="cpu", compute_type="int8")
+    return _model
+
+async def narrate(text: str, style: str) -> str:
+    key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    if not key: raise RuntimeError("Server တွင် OPENROUTER_API_KEY မသတ်မှတ်ရသေးပါ။")
+    prompt = f"""You are a professional Burmese movie recap narrator. Rewrite the Chinese transcript into natural spoken Burmese third-person narration, not dialogue dubbing and not a literal line-by-line translation. Preserve every event, names, cause/effect and order. Do not invent events. Keep narration concise for the scene duration. Use Myanmar script only. No headings, notes, quotes or stage directions. Style: {style}. Transcript:
+{text}"""
+    async with httpx.AsyncClient(timeout=90) as client:
+        r = await client.post("https://openrouter.ai/api/v1/chat/completions",
+          headers={"Authorization":f"Bearer {key}","Content-Type":"application/json","HTTP-Referer":"https://localhost","X-Title":"Myanmar AI Dubbing Studio"},
+          json={"model":os.getenv("OPENROUTER_MODEL","google/gemini-2.0-flash-001"),"messages":[{"role":"user","content":prompt}],"temperature":0.25})
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"]["content"].strip()
+
+async def make_tts(text: str, voice: str, out: Path, rate: str="+0%", pitch: str="+0Hz"):
+    await edge_tts.Communicate(text, VOICES[voice], rate=rate, pitch=pitch).save(str(out))
+
+def duration(path: Path) -> float:
+    p=subprocess.run(["ffprobe","-v","error","-show_entries","format=duration","-of","default=noprint_wrappers=1:nokey=1",str(path)],capture_output=True,text=True)
+    if p.returncode: raise RuntimeError(p.stderr)
+    return float(p.stdout.strip())
+
+@app.get("/health")
+def health(): return {"ok":True,"service":"Myanmar AI Dubbing Studio","voices":list(VOICES)}
+
+@app.post("/api/process")
+async def process_video(video: UploadFile=File(...), voice: str=Form("thiha"), style: str=Form("cinematic"), delivery: str=Form("normal")):
+    if voice not in VOICES: raise HTTPException(400,"မသိသောအသံရွေးချယ်မှု")
+    if not (video.filename or "").lower().endswith((".mp4",".mov",".mkv",".webm")): raise HTTPException(400,"MP4, MOV, MKV သို့မဟုတ် WEBM ဖိုင်သာ ထည့်ပါ။")
+    rates={"slow":("-8%","-2Hz"),"normal":("+0%","+0Hz"),"energetic":("+8%","+2Hz")}
+    if delivery not in rates: raise HTTPException(400,"မသိသော အသံပြောနှုန်းရွေးချယ်မှု")
+    rate,pitch=rates[delivery]
+    job=WORK/uuid.uuid4().hex; job.mkdir(parents=True)
+    src=job/("input"+Path(video.filename or "video.mp4").suffix.lower())
+    try:
+        with src.open("wb") as f:
+            while chunk:=await video.read(1024*1024): f.write(chunk)
+        original=job/"original.mp4"; wav=job/"source.wav"
+        run(["ffmpeg","-y","-i",str(src),"-map","0:v:0","-map","0:a:0?","-c:v","libx264","-preset","veryfast","-c:a","aac",str(original)])
+        check=subprocess.run(["ffprobe","-v","error","-select_streams","a:0","-show_entries","stream=index","-of","csv=p=0",str(original)],capture_output=True,text=True)
+        if check.returncode or not check.stdout.strip(): raise RuntimeError("ဗီဒီယိုထဲတွင် အသံလမ်းကြောင်း မတွေ့ပါ။")
+        run(["ffmpeg","-y","-i",str(original),"-vn","-ac","1","-ar","16000",str(wav)])
+        model=whisper_model()
+        segments,info=model.transcribe(str(wav),language="zh",vad_filter=True,beam_size=3)
+        segs=[{"start":float(s.start),"end":float(s.end),"text":s.text.strip()} for s in segments if s.text.strip()]
+        if not segs: raise RuntimeError("တရုတ်စကားပြောသံ မတွေ့ပါ။")
+        groups=[]; cur=[]; start=segs[0]["start"]
+        for s in segs:
+            if cur and s["end"]-start>22: groups.append(cur); cur=[]; start=s["start"]
+            cur.append(s)
+        if cur: groups.append(cur)
+        total=duration(original); pieces=[]
+        for i,g in enumerate(groups):
+            burmese=await narrate("\n".join(x["text"] for x in g),style)
+            mp3=job/f"part_{i}.mp3"; wavpart=job/f"part_{i}.wav"
+            await make_tts(burmese,voice,mp3,rate,pitch)
+            target=max(0.8,g[-1]["end"]-g[0]["start"])
+            run(["ffmpeg","-y","-i",str(mp3),"-ac","1","-ar","24000",str(wavpart)])
+            ratio=duration(wavpart)/target
+            speed=min(1.65,max(0.70,ratio))
+            fitted=job/f"fitted_{i}.wav"
+            run(["ffmpeg","-y","-i",str(wavpart),"-filter:a",f"atempo={speed:.4f}","-ac","1","-ar","24000",str(fitted)])
+            pieces.append((g[0]["start"],fitted))
+        inputs=[]; filters=[]
+        for _,p in pieces: inputs += ["-i",str(p)]
+        for i,(offset,_) in enumerate(pieces): filters.append(f"[{i+1}:a]adelay={int(offset*1000)}|{int(offset*1000)},volume=1.8[a{i}]")
+        labels="".join(f"[a{i}]" for i in range(len(pieces)))
+        filters.append(f"{labels}amix=inputs={len(pieces)}:duration=longest:normalize=0,apad,atrim=0:{total:.3f}[dub]")
+        run(["ffmpeg","-y","-i",str(original),*inputs,"-filter_complex",";".join(filters),"-map","0:v:0","-map","[dub]","-c:v","copy","-c:a","aac","-b:a","192k","-shortest",str(job/"Myanmar_Dubbed.mp4")])
+        (job/"transcript.json").write_text(json.dumps({"language":info.language,"segments":segs},ensure_ascii=False,indent=2),encoding="utf-8")
+        return {"ok":True,"job_id":job.name,"download_url":f"/api/download/{job.name}","segments":len(segs),"voice":VOICES[voice],"delivery":delivery,"note":"Scene အလိုက် အသံအချိန်ညှိထားသည်။ Lip-sync မပါဝင်ပါ။"}
+    except httpx.HTTPStatusError as e:
+        shutil.rmtree(job,ignore_errors=True); raise HTTPException(502,f"AI API error: {e.response.text[:1000]}")
+    except Exception as e:
+        shutil.rmtree(job,ignore_errors=True); raise HTTPException(500,str(e))
+
+@app.get("/api/download/{job_id}")
+def download(job_id: str):
+    if not job_id.isalnum(): raise HTTPException(400,"Invalid job id")
+    p=WORK/job_id/"Myanmar_Dubbed.mp4"
+    if not p.exists(): raise HTTPException(404,"ဖိုင်မတွေ့ပါ။")
+    return FileResponse(p,media_type="video/mp4",filename="Myanmar_Dubbed.mp4")
