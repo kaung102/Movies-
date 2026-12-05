@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, uuid, shutil, subprocess, json
+import os, uuid, shutil, subprocess, json, asyncio
 from pathlib import Path
 import httpx, edge_tts
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
@@ -52,7 +52,20 @@ async def narrate(text: str, style: str) -> str:
         return result
 
 async def make_tts(text: str, voice: str, out: Path, rate: str="+0%", pitch: str="+0Hz"):
-    await edge_tts.Communicate(text, VOICES[voice], rate=rate, pitch=pitch).save(str(out))
+    last_error = None
+    for attempt in range(3):
+        try:
+            out.unlink(missing_ok=True)
+            await edge_tts.Communicate(text, VOICES[voice], rate=rate, pitch=pitch).save(str(out))
+            if out.exists() and out.stat().st_size > 1024:
+                return
+            raise RuntimeError("Edge TTS မှ အသံဒေတာ မရရှိပါ။")
+        except Exception as e:
+            last_error = e
+            out.unlink(missing_ok=True)
+            if attempt < 2:
+                await asyncio.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"မြန်မာအသံထုတ်ရာတွင် ၃ ကြိမ်ကြိုးစားပြီး မအောင်မြင်ပါ: {last_error}")
 
 def duration(path: Path) -> float:
     p=subprocess.run(["ffprobe","-v","error","-show_entries","format=duration","-of","default=noprint_wrappers=1:nokey=1",str(path)],capture_output=True,text=True)
