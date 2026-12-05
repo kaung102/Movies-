@@ -26,14 +26,14 @@ def whisper_model():
     return _model
 
 async def narrate(text: str, style: str) -> str:
-    key = os.getenv("OPENROUTER_API_KEY", "").strip()
-    if not key: raise RuntimeError("Server တွင် OPENROUTER_API_KEY မသတ်မှတ်ရသေးပါ။")
+    key = os.getenv("GROQ_API_KEY", "").strip()
+    if not key: raise RuntimeError("Server တွင် GROQ_API_KEY မသတ်မှတ်ရသေးပါ။")
     prompt = f"""You are a professional Burmese movie recap narrator. Rewrite the Chinese transcript into natural spoken Burmese third-person narration, not dialogue dubbing and not a literal line-by-line translation. Preserve every event, names, cause/effect and order. Do not invent events. Keep narration concise for the scene duration. Use Myanmar script only. No headings, notes, quotes or stage directions. Style: {style}. Transcript:
 {text}"""
     async with httpx.AsyncClient(timeout=90) as client:
-        r = await client.post("https://openrouter.ai/api/v1/chat/completions",
+        r = await client.post("https://api.groq.com/openai/v1/chat/completions",
           headers={"Authorization":f"Bearer {key}","Content-Type":"application/json","HTTP-Referer":"https://localhost","X-Title":"Myanmar AI Dubbing Studio"},
-          json={"model":os.getenv("OPENROUTER_MODEL","google/gemini-2.0-flash-001"),"messages":[{"role":"user","content":prompt}],"temperature":0.25})
+          json={"model":os.getenv("GROQ_MODEL","llama-3.3-70b-versatile"),"messages":[{"role":"user","content":prompt}],"temperature":0.25})
         r.raise_for_status()
         return r.json()["choices"][0]["message"]["content"].strip()
 
