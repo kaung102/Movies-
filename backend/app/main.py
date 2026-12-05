@@ -156,9 +156,16 @@ def job_status(job_id: str):
     if not item: raise HTTPException(404,"လုပ်ငန်းစဉ် မတွေ့ပါ။ Server restart ဖြစ်ခဲ့နိုင်ပါသည်။")
     return item
 
+def cleanup_job(job_id: str) -> None:
+    # Keep the finished MP4 available until the download response has been sent.
+    shutil.rmtree(WORK / job_id, ignore_errors=True)
+    JOBS.pop(job_id, None)
+
 @app.get("/api/download/{job_id}")
-def download(job_id: str):
+def download(job_id: str, background_tasks: BackgroundTasks):
     if not job_id.isalnum(): raise HTTPException(400,"Invalid job id")
     p=WORK/job_id/"Myanmar_Dubbed.mp4"
     if not p.exists(): raise HTTPException(404,"ဖိုင်မတွေ့ပါ။")
-    return FileResponse(p,media_type="video/mp4",filename="Myanmar_Dubbed.mp4")
+    # FileResponse runs this cleanup only after the file has been sent to the client.
+    background_tasks.add_task(cleanup_job, job_id)
+    return FileResponse(p,media_type="video/mp4",filename="Myanmar_Dubbed.mp4",background=background_tasks)
