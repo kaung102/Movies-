@@ -27,11 +27,12 @@ def whisper_model():
         _model = WhisperModel(os.getenv("WHISPER_MODEL", "tiny"), device="cpu", compute_type="int8")
     return _model
 
-async def narrate(text: str, style: str) -> str:
+async def narrate(text: str, style: str, target_seconds: float, shorten: bool=False) -> str:
     key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key:
         raise RuntimeError("Server တွင် GEMINI_API_KEY မသတ်မှတ်ရသေးပါ။")
-    prompt = f"""You are a professional Burmese movie recap narrator. Rewrite the Chinese transcript into natural spoken Burmese third-person narration, not dialogue dubbing and not a literal line-by-line translation. Preserve every event, names, cause/effect and order. Do not invent events. Keep narration concise for the scene duration. Use Myanmar script only. No headings, notes, quotes or stage directions. Style: {style}. Transcript:
+    timing_instruction = (f"The narration must fit naturally within about {target_seconds:.1f} seconds at a normal speaking pace. Prioritize the key visible actions in this time window. " + ("Shorten more aggressively while preserving the main events and their order; remove repetition and minor detail, never add facts. " if shorten else "Be concise but complete; do not rush or pad with silence. "))
+    prompt = f"""You are a professional Burmese movie recap narrator. Rewrite the Chinese transcript into natural spoken Burmese third-person narration, not dialogue dubbing and not a literal line-by-line translation. Preserve the key events, names, cause/effect and order. Do not invent events. {timing_instruction} Use Myanmar script only. No headings, notes, quotes or stage directions. Style: {style}. Transcript:
 {text}"""
     model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
     async with httpx.AsyncClient(timeout=120) as client:
@@ -120,17 +121,30 @@ async def process_job(job: Path, src: Path, voice: str, style: str, delivery: st
         if cur: groups.append(cur)
         JOBS[job.name]["stage"]="မြန်မာ Movies Recap ဇာတ်ကြောင်းရေးပြီး အသံထုတ်နေသည်"
         total=duration(src); pieces=[]
-        narration_cursor=0.0
         for i,g in enumerate(groups):
-            burmese=await narrate("\n".join(x["text"] for x in g),style)
+            scene_start=float(g[0]["start"])
+            scene_end=float(groups[i+1][0]["start"]) if i+1<len(groups) else total
+            scene_window=max(1.0,scene_end-scene_start)
+            target_seconds=max(1.0,scene_window*0.82)
+            transcript="\\n".join(x["text"] for x in g)
+            burmese=await narrate(transcript,style,target_seconds)
             mp3=job/f"part_{i}.mp3"; wavpart=job/f"part_{i}.wav"
             await make_tts(burmese,voice,mp3,rate,pitch)
             run(["ffmpeg","-threads","1","-y","-i",str(mp3),"-ac","1","-ar","24000","-threads","1",str(wavpart)])
-            # Keep a consistent natural speaking rate; do not independently time-stretch every chunk.
-            # If a chunk runs long, place the next chunk after it instead of overlapping narration.
-            voice_start=max(float(g[0]["start"]),narration_cursor)
-            pieces.append((voice_start,wavpart))
-            narration_cursor=voice_start+duration(wavpart)
+            spoken=duration(wavpart)
+            # If the first draft is too long for its scene window, ask Gemini to shorten it before changing voice speed.
+            if spoken>target_seconds:
+                burmese=await narrate(transcript,style,target_seconds,shorten=True)
+                await make_tts(burmese,voice,mp3,rate,pitch)
+                run(["ffmpeg","-threads","1","-y","-i",str(mp3),"-ac","1","-ar","24000","-threads","1",str(wavpart)])
+                spoken=duration(wavpart)
+            # Only apply a small final speed correction; keep each narration anchored to its own scene window.
+            if spoken>target_seconds:
+                speed=min(1.20,spoken/target_seconds)
+                fitted=job/f"fitted_{i}.wav"
+                run(["ffmpeg","-threads","1","-y","-i",str(wavpart),"-filter:a",f"atempo={speed:.4f}","-ac","1","-ar","24000","-threads","1",str(fitted)])
+                wavpart=fitted
+            pieces.append((scene_start,wavpart))
         JOBS[job.name]["stage"]="မြန်မာအသံနှင့် ဗီဒီယိုကို ပေါင်းစပ်နေသည်"
         inputs=[]; filters=[]
         for _,p in pieces: inputs += ["-i",str(p)]
