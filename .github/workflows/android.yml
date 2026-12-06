@@ -2,7 +2,7 @@ name: Build Android APK
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ main, fix-resume-after-app-reopen ]
 jobs:
   build:
     runs-on: ubuntu-latest
