@@ -9,7 +9,7 @@
 <section class="card"><h2>၄။ AI Server</h2><label>Server HTTPS လိပ်စာ</label><input id="server" type="url" placeholder="https://your-server-address"><p class="notice">API Key ကို APK ထဲမထည့်ပါနှင့်။ Server ပေါ်တွင်သာ သိမ်းပါ။ Backend Server မတပ်ဆင်ရသေးပါက လုပ်ငန်းစဉ် မစနိုင်ပါ။</p><button id="start">လုပ်ငန်းစဉ်စတင်ရန်</button><div id="status" class="status">ဗီဒီယို၊ ဇာတ်ကြောင်းအသံနှင့် Server လိပ်စာ ထည့်ပါ။</div><a id="download" class="btn" style="display:none" href="#">ပြီးဆုံးသော MP4 ဒေါင်းလုဒ်</a></section>
 </main><script>
 const file=document.getElementById('video'),audioFile=document.getElementById('narration'),preview=document.getElementById('preview'),audioPreview=document.getElementById('audioPreview'),status=document.getElementById('status'),server=document.getElementById('server');
-try{server.value=localStorage.getItem('dubbing_server_url')||''}catch(e){}
+try{server.value=localStorage.getItem('dubbing_server_url')||'https://movies-7qr8.onrender.com'}catch(e){}
 server.addEventListener('change',()=>{try{localStorage.setItem('dubbing_server_url',server.value.trim())}catch(e){}});
 file.addEventListener('change',()=>{const f=file.files[0];if(!f)return;preview.src=URL.createObjectURL(f);preview.style.display='block';document.getElementById('info').textContent='ဗီဒီယို: '+f.name+' ('+(f.size/1048576).toFixed(1)+' MB)'});
 audioFile.addEventListener('change',()=>{const f=audioFile.files[0];if(!f)return;audioPreview.src=URL.createObjectURL(f);audioPreview.style.display='block';document.getElementById('audioInfo').textContent='အသံ: '+f.name+' ('+(f.size/1048576).toFixed(1)+' MB)'});
