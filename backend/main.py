@@ -1,6 +1,7 @@
 import os, json, uuid, shutil, subprocess, threading, time
 from pathlib import Path
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from google import genai
 from google.genai import types
@@ -11,6 +12,14 @@ ROOT.mkdir(parents=True, exist_ok=True)
 JOBS = {}
 LOCK = threading.Lock()
 app = FastAPI(title="Movies Recap Scene Matcher", version="1.0.0")
+# Android WebView (file:// origin) and browser clients need cross-origin API access.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 def run(cmd):
     p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
