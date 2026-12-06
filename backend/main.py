@@ -118,6 +118,7 @@ def process_job(job_id, video, audio, folder, mode):
     except Exception as e:
         with LOCK: JOBS[job_id].update(status="failed",stage="မအောင်မြင်ပါ",error=str(e))
 
+@app.api_route("/", methods=["GET","HEAD"])
 @app.get("/health")
 def health(): return {"status":"ok","service":"movies-recap-scene-matcher"}
 
