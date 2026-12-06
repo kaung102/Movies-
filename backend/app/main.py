@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, uuid, shutil, subprocess, json, asyncio, base64
+import os, uuid, shutil, subprocess, json, asyncio, base64, gc
 from pathlib import Path
 import httpx, edge_tts
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
@@ -24,7 +24,7 @@ def run(cmd: list[str]) -> None:
 def whisper_model():
     global _model
     if _model is None:
-        _model = WhisperModel(os.getenv("WHISPER_MODEL", "tiny"), device="cpu", compute_type="int8")
+        _model = WhisperModel(os.getenv("WHISPER_MODEL", "tiny"), device="cpu", compute_type="int8", cpu_threads=1, num_workers=1)
     return _model
 
 async def narrate(text: str, style: str, target_seconds: float, shorten: bool=False, scene_frames: list[tuple[float, Path]] | None=None) -> str:
@@ -79,10 +79,10 @@ def duration(path: Path) -> float:
     return float(p.stdout.strip())
 
 def extract_video_frames(src: Path, job: Path, total: float) -> list[tuple[float, Path]]:
-    # Sample at most 48 low-resolution frames so visual analysis stays within the Free instance memory budget.
-    interval = max(4.0, total / 48.0)
+    # Sample at most 24 smaller frames to reduce FFmpeg and image payload memory on 512 MiB instances.
+    interval = max(6.0, total / 24.0)
     pattern = job / "scene_%03d.jpg"
-    run(["ffmpeg", "-threads", "1", "-y", "-i", str(src), "-vf", f"fps=1/{interval:.3f},scale=384:-2", "-q:v", "8", "-frames:v", "48", str(pattern)])
+    run(["ffmpeg", "-threads", "1", "-y", "-i", str(src), "-vf", f"fps=1/{interval:.3f},scale=320:-2", "-q:v", "10", "-frames:v", "24", str(pattern)])
     frames = [(index * interval, path) for index, path in enumerate(sorted(job.glob("scene_*.jpg")))]
     if not frames:
         raise RuntimeError("ဗီဒီယိုမြင်ကွင်းပုံရိပ်များကို မဖတ်နိုင်ပါ။")
@@ -139,10 +139,19 @@ async def process_job(job: Path, src: Path, voice: str, style: str, delivery: st
         run(["ffmpeg","-threads","1","-y","-i",str(src),"-vn","-ac","1","-ar","16000","-threads","1",str(wav)])
         JOBS[job.name]["stage"]="တရုတ်အသံ AI Model ကို ပြင်ဆင်နေသည်"
         def transcribe_sync(audio_path: str):
+            global _model
             model=whisper_model()
-            segments,info=model.transcribe(audio_path,language="zh",vad_filter=False,beam_size=1,condition_on_previous_text=False)
-            items=[{"start":float(s.start),"end":float(s.end),"text":s.text.strip()} for s in segments if s.text.strip()]
-            return info.language, items
+            try:
+                segments,info=model.transcribe(audio_path,language="zh",vad_filter=False,beam_size=1,best_of=1,condition_on_previous_text=False)
+                items=[{"start":float(s.start),"end":float(s.end),"text":s.text.strip()} for s in segments if s.text.strip()]
+                detected_language=info.language
+                return detected_language, items
+            finally:
+                # Whisper is only needed for transcription. Release its large native memory
+                # before Gemini, TTS and FFmpeg stages run on the 512 MiB Render instance.
+                _model=None
+                del model
+                gc.collect()
         JOBS[job.name]["stage"]="တရုတ်စကားပြောသံကို စာပြောင်းနေသည်"
         language,segs=await run_in_threadpool(transcribe_sync,str(wav))
         if not segs: raise RuntimeError("တရုတ်စကားပြောသံ မတွေ့ပါ။")
