@@ -105,6 +105,145 @@ def root(): return {"ok":True,"service":"Myanmar AI Dubbing Studio API","health"
 @app.get("/health")
 def health(): return {"ok":True,"service":"Myanmar AI Dubbing Studio","voices":list(VOICES)}
 
+
+
+@app.post("/api/sync")
+async def sync_video_audio(background_tasks: BackgroundTasks, video: UploadFile=File(...), narration: UploadFile=File(...)):
+    """Match a separately supplied narration track to semantically relevant movie shots."""
+    vname=(video.filename or "movie.mp4").lower()
+    aname=(narration.filename or "narration.mp3").lower()
+    if not vname.endswith((".mp4",".mov",".mkv",".webm")):
+        raise HTTPException(400,"MP4, MOV, MKV သို့မဟုတ် WEBM ဗီဒီယိုသာ ထည့်ပါ။")
+    if not aname.endswith((".mp3",".wav",".m4a",".aac",".ogg",".flac",".webm")):
+        raise HTTPException(400,"MP3, WAV, M4A, AAC, OGG သို့မဟုတ် FLAC အသံဖိုင်သာ ထည့်ပါ။")
+    active_ids={job_id for job_id,item in JOBS.items() if item.get("status")=="processing"}
+    for old_job in list(WORK.iterdir()):
+        if old_job.is_dir() and old_job.name not in active_ids:
+            shutil.rmtree(old_job,ignore_errors=True)
+            JOBS.pop(old_job.name,None)
+    job=WORK/uuid.uuid4().hex
+    job.mkdir(parents=True)
+    src=job/("movie"+Path(vname).suffix)
+    audio=job/("narration"+Path(aname).suffix)
+    try:
+        for upload,dest in ((video,src),(narration,audio)):
+            with dest.open("wb") as out:
+                while chunk:=await upload.read(1024*1024):
+                    out.write(chunk)
+    except Exception:
+        shutil.rmtree(job,ignore_errors=True)
+        raise
+    JOBS[job.name]={"status":"processing","stage":"Video နဲ့ မြန်မာဇာတ်ကြောင်းအသံကို လက်ခံပြီးပါပြီ","error":None,"download_url":None}
+    background_tasks.add_task(process_sync_job,job,src,audio)
+    return {"ok":True,"job_id":job.name,"status_url":f"/api/status/{job.name}"}
+
+
+async def choose_matching_frames(chunks: list[dict], frames: list[tuple[float, Path]]) -> list[int]:
+    key=os.getenv("GEMINI_API_KEY","").strip()
+    if not key:
+        raise RuntimeError("Server တွင် GEMINI_API_KEY မသတ်မှတ်ရသေးပါ။")
+    prompt = (
+        "You are selecting movie shots for a Burmese movie-recap voiceover. "
+        "Each narration item is a spoken Burmese story segment. Each attached image is a sampled frame "
+        "from the source movie, with its original timestamp. For every narration item, select the single "
+        "frame whose visible scene best illustrates that narration's meaning. Match actions, characters, "
+        "objects and setting; do not select merely the nearest timestamp. Preserve narration order, but "
+        "the chosen source timestamps may move forward or backward because recap editing can reorder shots. "
+        "Never invent what is shown. If uncertain, choose the closest visual match. "
+        "Return ONLY valid JSON in this exact shape: {\"matches\":[{\"chunk\":0,\"frame\":0}]}. "
+        "Include exactly one match for every chunk. Frame indices are zero-based.\n\n"
+        "Narration segments:\n" +
+        json.dumps([{"chunk":i,"text":c["text"],"duration_seconds":round(c["end"]-c["start"],2)} for i,c in enumerate(chunks)],ensure_ascii=False)
+    )
+    parts=[{"text":prompt}]
+    for i,(timestamp,path) in enumerate(frames):
+        parts.append({"text":f"Frame index {i}; original movie timestamp {timestamp:.2f} seconds."})
+        parts.append({"inline_data":{"mime_type":"image/jpeg","data":base64.b64encode(path.read_bytes()).decode("ascii")}})
+    model=os.getenv("GEMINI_MODEL","gemini-2.5-flash")
+    async with httpx.AsyncClient(timeout=180) as client:
+        response=await client.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            headers={"x-goog-api-key":key,"Content-Type":"application/json"},
+            json={"contents":[{"role":"user","parts":parts}],"generationConfig":{"temperature":0.1,"responseMimeType":"application/json","maxOutputTokens":2048}}
+        )
+        response.raise_for_status()
+        data=response.json()
+    text_out="".join(p.get("text","") for p in data.get("candidates",[{}])[0].get("content",{}).get("parts",[])).strip()
+    parsed=json.loads(text_out)
+    matches=parsed.get("matches",[])
+    selected=[None]*len(chunks)
+    for item in matches:
+        ci=int(item["chunk"]); fi=int(item["frame"])
+        if 0<=ci<len(chunks) and 0<=fi<len(frames):
+            selected[ci]=fi
+    if any(x is None for x in selected):
+        raise RuntimeError("AI မှ ရုပ်ကွက်ရွေးချယ်မှု မပြည့်စုံပါ။ ထပ်မံကြိုးစားပါ။")
+    return [int(x) for x in selected]
+
+
+async def process_sync_job(job: Path, src: Path, audio: Path):
+    try:
+        JOBS[job.name]["stage"]="Video နဲ့ အသံဖိုင်ကြာချိန် စစ်ဆေးနေသည်"
+        total=duration(src)
+        audio_total=duration(audio)
+        if total<=0 or audio_total<=0:
+            raise RuntimeError("Video သို့မဟုတ် အသံဖိုင်ကြာချိန် မမှန်ပါ။")
+        JOBS[job.name]["stage"]="မြန်မာဇာတ်ကြောင်းအသံကို စာသားနဲ့ အချိန်အဖြစ် ခွဲနေသည်"
+        wav=job/"narration.wav"
+        run(["ffmpeg","-threads","1","-y","-i",str(audio),"-vn","-ac","1","-ar","16000","-threads","1",str(wav)])
+        def transcribe_voice(path: str):
+            global _model
+            model=whisper_model()
+            try:
+                segments,info=model.transcribe(path,language="my",vad_filter=True,beam_size=1,best_of=1,condition_on_previous_text=False)
+                rows=[{"start":float(s.start),"end":float(s.end),"text":s.text.strip()} for s in segments if s.text.strip()]
+                return rows
+            finally:
+                _model=None
+                del model
+                gc.collect()
+        speech=await run_in_threadpool(transcribe_voice,str(wav))
+        if not speech:
+            raise RuntimeError("အသံထဲမှ မြန်မာစကားပြောစာသား မတွေ့ပါ။")
+        chunks=[]
+        current=[]
+        start=speech[0]["start"]
+        for seg in speech:
+            if current and (seg["end"]-start>10 or seg["start"]-current[-1]["end"]>1.2):
+                chunks.append({"start":start,"end":current[-1]["end"],"text":" ".join(x["text"] for x in current)})
+                current=[]; start=seg["start"]
+            if not current: start=seg["start"]
+            current.append(seg)
+        if current:
+            chunks.append({"start":start,"end":current[-1]["end"],"text":" ".join(x["text"] for x in current)})
+        JOBS[job.name]["stage"]="Movie ရုပ်ကွက်တွေကို အချိန်လိုက် ဖတ်ရှုနေသည်"
+        frames=await run_in_threadpool(extract_video_frames,src,job,total)
+        JOBS[job.name]["stage"]="ဇာတ်ကြောင်းအဓိပ္ပာယ်နဲ့ ကိုက်ညီတဲ့ ရုပ်ကွက်တွေကို AI ရွေးနေသည်"
+        selected=await choose_matching_frames(chunks,frames)
+        JOBS[job.name]["stage"]="ရွေးထားတဲ့ ရုပ်ကွက်တွေကို အသံအချိန်နဲ့ တစ်ထပ်တည်း ညှိနေသည်"
+        concat_list=job/"concat.txt"
+        entries=[]
+        for i,(chunk,frame_index) in enumerate(zip(chunks,selected)):
+            seg_start=max(0.0,chunk["start"])
+            seg_end=min(audio_total,chunk["end"])
+            seg_len=max(0.25,seg_end-seg_start)
+            movie_start=max(0.0,min(frames[frame_index][0],max(0.0,total-seg_len)))
+            out=job/f"matched_{i:03d}.mp4"
+            run(["ffmpeg","-threads","1","-y","-ss",f"{movie_start:.3f}","-i",str(src),"-ss",f"{seg_start:.3f}","-i",str(wav),"-t",f"{seg_len:.3f}","-map","0:v:0","-map","1:a:0","-vf","scale=trunc(iw/2)*2:trunc(ih/2)*2","-c:v","libx264","-preset","ultrafast","-crf","24","-c:a","aac","-b:a","128k","-shortest","-threads","1",str(out)])
+            entries.append(f"file '{out.as_posix()}'")
+        concat_list.write_text("\n".join(entries)+"\n",encoding="utf-8")
+        result_file=job/"Myanmar_Dubbed.mp4"
+        run(["ffmpeg","-threads","1","-y","-f","concat","-safe","0","-i",str(concat_list),"-c","copy","-movflags","+faststart",str(result_file)])
+        result={"ok":True,"job_id":job.name,"download_url":f"/api/download/{job.name}","narration_segments":len(chunks),"matched_scenes":len(selected),"note":"အသံဖိုင်ကို မူရင်းအတိုင်းထားပြီး အဓိပ္ပာယ်ကိုက်ညီသော ရုပ်ကွက်များကို ရွေးချယ်တည်းဖြတ်ထားသည်။"}
+        JOBS[job.name].update({"status":"completed","stage":"ပြီးပါပြီ","download_url":result["download_url"],"result":result})
+    except httpx.HTTPStatusError as e:
+        JOBS[job.name].update({"status":"failed","stage":"AI API အမှား","error":f"AI API error: {e.response.text[:1000]}"})
+        shutil.rmtree(job,ignore_errors=True)
+    except Exception as e:
+        JOBS[job.name].update({"status":"failed","stage":"လုပ်ဆောင်မှု မအောင်မြင်ပါ","error":str(e)})
+        shutil.rmtree(job,ignore_errors=True)
+
+
 @app.post("/api/process")
 async def process_video(background_tasks: BackgroundTasks, video: UploadFile=File(...), voice: str=Form("thiha"), style: str=Form("cinematic"), delivery: str=Form("normal")):
     if voice not in VOICES: raise HTTPException(400,"မသိသောအသံရွေးချယ်မှု")
