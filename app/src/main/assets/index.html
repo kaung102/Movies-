@@ -8,8 +8,43 @@
 <section class="card"><h2>၃။ AI Server</h2><label>Server HTTPS လိပ်စာ</label><input id="server" type="url" placeholder="https://your-server-address"><p class="notice">API Key ကို APK ထဲမထည့်ပါနှင့်။ Server ပေါ်တွင်သာ သိမ်းပါ။ လက်ရှိ APK သည် Server လိပ်စာလိုအပ်ပြီး Server မတပ်ဆင်ရသေးပါက အလုပ်မလုပ်နိုင်ပါ။</p><button id="start">လုပ်ငန်းစဉ်စတင်ရန်</button><div id="status" class="status">Server လိပ်စာနှင့် ဗီဒီယိုဖိုင် ထည့်ပါ။</div><a id="download" class="btn" style="display:none" href="#">မြန်မာအသံပါသော MP4 ဒေါင်းလုဒ်</a></section>
 </main><script>
 const file=document.getElementById('video'),preview=document.getElementById('preview'),status=document.getElementById('status'),server=document.getElementById('server');
+const startButton=document.getElementById('start'),downloadLink=document.getElementById('download');
+const JOB_KEY='myanmar_dubbing_active_job';
 try{server.value=localStorage.getItem('dubbing_server_url')||''}catch(e){}
 server.addEventListener('change',()=>{try{localStorage.setItem('dubbing_server_url',server.value.trim())}catch(e){}});
 file.addEventListener('change',()=>{const f=file.files[0];if(!f)return;preview.src=URL.createObjectURL(f);preview.style.display='block';document.getElementById('info').textContent='ရွေးထားသောဖိုင်: '+f.name+' ('+(f.size/1048576).toFixed(1)+' MB)'});
-document.getElementById('start').addEventListener('click',async()=>{const f=file.files[0],base=server.value.trim().replace(/\/$/,'');if(!f){status.textContent='အရင်ဆုံး ဗီဒီယိုရွေးပါ။';return}if(!/^https:\/\//i.test(base)){status.textContent='HTTPS Server URL ထည့်ပါ။';return}if(f.size>1073741824){status.textContent='ဗီဒီယို 1 GB ထက်ကြီးနေပါသည်။';return}const b=document.getElementById('start'),dl=document.getElementById('download');b.disabled=true;b.textContent='လုပ်ဆောင်နေသည်…';dl.style.display='none';status.textContent='ဗီဒီယို Upload လုပ်နေသည်…';const d=new FormData();d.append('video',f);d.append('voice',document.getElementById('voice').value);d.append('style',document.getElementById('style').value);d.append('delivery',document.getElementById('delivery').value);try{const r=await fetch(base+'/api/process',{method:'POST',body:d});let x;try{x=await r.json()}catch(e){throw Error('Server မှ အဖြေမရပါ။')}if(!r.ok)throw Error(x.detail||'Server error');status.textContent='Upload ပြီးပါပြီ။ AI လုပ်ဆောင်နေသည်…';for(let i=0;i<720;i++){await new Promise(resolve=>setTimeout(resolve,3000));const sr=await fetch(base+x.status_url,{cache:'no-store'});if(!sr.ok)throw Error('လုပ်ငန်းစဉ်အခြေအနေ မရပါ။');const st=await sr.json();status.textContent=st.stage||'လုပ်ဆောင်နေသည်…';if(st.status==='completed'){dl.href=base+st.download_url;dl.style.display='block';status.textContent='ပြီးပါပြီ။ MP4 ဖိုင်ရပါပြီ။';break}if(st.status==='failed')throw Error(st.error||'လုပ်ဆောင်မှု မအောင်မြင်ပါ။');if(i===719)throw Error('အချိန်ကြာလွန်းနေပါသည်။ Server အခြေအနေကို စစ်ပါ။')}}catch(e){status.textContent='မအောင်မြင်ပါ: '+e.message+'\nServer URL နှင့် Server အခြေအနေကို စစ်ပါ။'}finally{b.disabled=false;b.textContent='လုပ်ငန်းစဉ်စတင်ရန်'}});
+function setBusy(busy){startButton.disabled=busy;startButton.textContent=busy?'လုပ်ဆောင်နေသည်…':'လုပ်ငန်းစဉ်စတင်ရန်'}
+function clearActiveJob(){try{localStorage.removeItem(JOB_KEY)}catch(e){}}
+async function watchJob(job){
+ setBusy(true);downloadLink.style.display='none';status.textContent='လုပ်ငန်းစဉ်ကို ပြန်လည်ချိတ်ဆက်နေသည်…';
+ let networkErrors=0;
+ while(true){
+  try{
+   const response=await fetch(job.base+job.status_url,{cache:'no-store'});
+   if(response.status===404){clearActiveJob();status.textContent='Server မှ လက်ရှိလုပ်ငန်းစဉ်ကို မတွေ့တော့ပါ။ Server ပြန်စတင်ခဲ့နိုင်သည်။ ဗီဒီယိုကို ပြန်တင်ရန် လိုအပ်နိုင်ပါသည်။';setBusy(false);return}
+   if(!response.ok)throw Error('အခြေအနေစစ်ဆေးမှု မအောင်မြင်ပါ ('+response.status+')');
+   const state=await response.json();networkErrors=0;status.textContent=state.stage||'AI လုပ်ဆောင်နေသည်…';
+   if(state.status==='completed'){downloadLink.href=job.base+state.download_url;downloadLink.style.display='block';status.textContent='ပြီးပါပြီ။ MP4 ဖိုင်ရပါပြီ။';clearActiveJob();setBusy(false);return}
+   if(state.status==='failed'){clearActiveJob();status.textContent='မအောင်မြင်ပါ: '+(state.error||'လုပ်ဆောင်မှု မအောင်မြင်ပါ။');setBusy(false);return}
+  }catch(e){networkErrors++;status.textContent='Server နှင့် ချိတ်ဆက်မှု ပြတ်တောက်နေသည်။ ပြန်ချိတ်ဆက်နေသည်… ('+networkErrors+')'}
+  await new Promise(resolve=>setTimeout(resolve,networkErrors?5000:3000));
+ }
+}
+try{const saved=localStorage.getItem(JOB_KEY);if(saved){const job=JSON.parse(saved);if(job&&job.base&&job.status_url)watchJob(job);else clearActiveJob()}}catch(e){clearActiveJob()}
+document.getElementById('start').addEventListener('click',async()=>{
+ const f=file.files[0],base=server.value.trim().replace(/\/$/,'');
+ if(!f){status.textContent='အရင်ဆုံး ဗီဒီယိုရွေးပါ။';return}
+ if(!/^https:\/\//i.test(base)){status.textContent='HTTPS Server URL ထည့်ပါ။';return}
+ if(f.size>1073741824){status.textContent='ဗီဒီယို 1 GB ထက်ကြီးနေပါသည်။';return}
+ if(localStorage.getItem(JOB_KEY)){status.textContent='ယခင်လုပ်ငန်းစဉ် မပြီးသေးပါ။ အရင်ဆုံး အခြေအနေကို စစ်ဆေးနေပါသည်။';return}
+ setBusy(true);downloadLink.style.display='none';status.textContent='ဗီဒီယို Upload လုပ်နေသည်…';
+ const data=new FormData();data.append('video',f);data.append('voice',document.getElementById('voice').value);data.append('style',document.getElementById('style').value);data.append('delivery',document.getElementById('delivery').value);
+ try{
+  const response=await fetch(base+'/api/process',{method:'POST',body:data});
+  let result;try{result=await response.json()}catch(e){throw Error('Server မှ အဖြေမရပါ။')}
+  if(!response.ok)throw Error(result.detail||'Server error');
+  const job={base:base,status_url:result.status_url,job_id:result.job_id};
+  localStorage.setItem(JOB_KEY,JSON.stringify(job));status.textContent='Upload ပြီးပါပြီ။ AI လုပ်ဆောင်နေသည်…';await watchJob(job);
+ }catch(e){status.textContent='မအောင်မြင်ပါ: '+e.message+'\nServer URL နှင့် Server အခြေအနေကို စစ်ပါ။';setBusy(false)}
+});
 </script></body></html>
