@@ -110,6 +110,12 @@ async def process_video(background_tasks: BackgroundTasks, video: UploadFile=Fil
     if voice not in VOICES: raise HTTPException(400,"မသိသောအသံရွေးချယ်မှု")
     if not (video.filename or "").lower().endswith((".mp4",".mov",".mkv",".webm")): raise HTTPException(400,"MP4, MOV, MKV သို့မဟုတ် WEBM ဖိုင်သာ ထည့်ပါ။")
     if delivery not in {"slow","normal","energetic"}: raise HTTPException(400,"မသိသော အသံပြောနှုန်းရွေးချယ်မှု")
+    # A new upload starts a new retention cycle: keep active jobs, remove older finished/failed outputs.
+    active_ids={job_id for job_id,item in JOBS.items() if item.get("status")=="processing"}
+    for old_job in list(WORK.iterdir()):
+        if old_job.is_dir() and old_job.name not in active_ids:
+            shutil.rmtree(old_job,ignore_errors=True)
+            JOBS.pop(old_job.name,None)
     job=WORK/uuid.uuid4().hex
     job.mkdir(parents=True)
     srcfile=job/("input"+Path(video.filename or "video.mp4").suffix.lower())
@@ -200,16 +206,10 @@ def job_status(job_id: str):
     if not item: raise HTTPException(404,"လုပ်ငန်းစဉ် မတွေ့ပါ။ Server restart ဖြစ်ခဲ့နိုင်ပါသည်။")
     return item
 
-def cleanup_job(job_id: str) -> None:
-    # Keep the finished MP4 available until the download response has been sent.
-    shutil.rmtree(WORK / job_id, ignore_errors=True)
-    JOBS.pop(job_id, None)
-
 @app.get("/api/download/{job_id}")
-def download(job_id: str, background_tasks: BackgroundTasks):
+def download(job_id: str):
     if not job_id.isalnum(): raise HTTPException(400,"Invalid job id")
     p=WORK/job_id/"Myanmar_Dubbed.mp4"
     if not p.exists(): raise HTTPException(404,"ဖိုင်မတွေ့ပါ။")
-    # FileResponse runs this cleanup only after the file has been sent to the client.
-    background_tasks.add_task(cleanup_job, job_id)
-    return FileResponse(p,media_type="video/mp4",filename="Myanmar_Dubbed.mp4",background=background_tasks)
+    # Keep the completed file so the user can download it again. It is removed on the next upload.
+    return FileResponse(p,media_type="video/mp4",filename="Myanmar_Dubbed.mp4")
